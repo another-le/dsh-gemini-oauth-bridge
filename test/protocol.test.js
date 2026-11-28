@@ -503,7 +503,7 @@ test('history translation re-attaches thoughtSignature via opts.getSignature', (
 
 // ---------- tier resolution & model catalog parsing ----------
 
-import { resolveTier, parseAvailableModels, parseQuotaSummary, groupModelsByEffort, resolveUpstreamModelId, isTrustedAuthority } from '../lib/protocol.js';
+import { resolveTier, parseAvailableModels, parseQuotaSummary, parseRetryDelayMs, resolveRateLimitCooldownMs, groupModelsByEffort, resolveUpstreamModelId, isTrustedAuthority } from '../lib/protocol.js';
 
 test('resolveTier prefers the paid subscription tier over currentTier', () => {
   assert.equal(resolveTier({ paidTier: { id: 'g1-pro-tier', name: 'Google AI Pro' }, currentTier: { id: 'free-tier' } }), 'g1-pro-tier');
@@ -572,11 +572,87 @@ test('parseAvailableModels treats available:false as unavailable and falls back 
     models: {
       'gone-model': { available: false, tagTitle: 'Unavailable' },
       'ok-model': { available: true, max_tokens: 4096 },
+      'internal-slot': { isInternal: true, maxTokens: 16384 },
     },
   });
   assert.deepEqual(parsed.ids, ['ok-model']);
   assert.equal(parsed.unavailable['gone-model'], 'Unavailable');
   assert.deepEqual(parsed.caps['ok-model'], { contextLength: 4096 });
+});
+
+test('parseAvailableModels follows agentModelSorts order and excludes non-picker models', () => {
+  const parsed = parseAvailableModels({
+    models: {
+      'gemini-2.5-flash': { displayName: 'Gemini 3.5 Flash Lite', recommended: true, maxTokens: 1048576, maxOutputTokens: 65535, supportsImages: true },
+      'gemini-3.1-flash-image': { displayName: 'Gemini 3.1 Flash Image', maxTokens: 65536, maxOutputTokens: 65536, supportsImages: true },
+      'gemini-3.8-flash-tiered': { recommended: true, maxTokens: 1048576, maxOutputTokens: 65536, supportsImages: true },
+      'gemini-4-hydrogen-sonar': { recommended: true, maxTokens: 1048576, maxOutputTokens: 65536, supportsImages: true },
+      'tab_flash_lite_preview': { maxTokens: 16384, maxOutputTokens: 4096 },
+      'chat_20706': { isInternal: true, maxTokens: 16384 },
+      'gpt-oss-120b-medium': { displayName: 'GPT-OSS 120B (Medium)', recommended: true, maxTokens: 131072, maxOutputTokens: 32768 },
+      'gemini-4-neon-low': { displayName: 'Gemini 4 Neon (Low)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+      'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+      'gemini-4-neon-xhigh': { displayName: 'Gemini 4 Neon (XHigh)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+      'gemini-4-carbon-high': { displayName: 'Gemini 4 Carbon (High)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+      'gemini-4-carbon-low': { displayName: 'Gemini 4 Carbon (Low)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+      'gemini-4-argon-disabled': { disabled: true, tagTitle: 'Unavailable', tagDescription: 'Requires Pro or Ultra' },
+    },
+    agentModelSorts: [
+      {
+        displayName: 'Recommended',
+        groups: [
+          {
+            modelIds: [
+              'gemini-4-neon-high',
+              'gemini-4-neon-xhigh',
+              'gemini-4-neon-low',
+              'gemini-4-carbon-high',
+              'gemini-4-carbon-low',
+              'gemini-4-argon-disabled',
+              'chat_20706',
+              'missing-from-models',
+              'gpt-oss-120b-medium',
+              'gemini-4-neon-high',
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(parsed.ids, [
+    'gemini-4-neon-high',
+    'gemini-4-neon-xhigh',
+    'gemini-4-neon-low',
+    'gemini-4-carbon-high',
+    'gemini-4-carbon-low',
+    'gpt-oss-120b-medium',
+  ]);
+  assert.deepEqual(parsed.caps['gemini-4-neon-xhigh'], {
+    contextLength: 1048576,
+    maxCompletionTokens: 262144,
+    supportsImages: true,
+  });
+  assert.ok(!('gemini-2.5-flash' in parsed.caps));
+  assert.equal(parsed.unavailable['gemini-4-argon-disabled'], 'Requires Pro or Ultra');
+
+  const grouped = groupModelsByEffort(parsed.ids, parsed.caps);
+  assert.deepEqual(grouped.map((m) => m.id), ['gemini-4-neon', 'gemini-4-carbon', 'gpt-oss-120b-medium']);
+  assert.deepEqual(grouped[0].reasoningEfforts, { low: 'low', high: 'high', xhigh: 'xhigh' });
+  assert.equal(grouped[0].maxTokens, 262144);
+});
+
+test('parseAvailableModels falls back to enabled models when agentModelSorts has no valid ids', () => {
+  const parsed = parseAvailableModels({
+    models: {
+      'gemini-4-neon-high': { maxTokens: 1048576, maxOutputTokens: 262144 },
+      'internal-model': { isInternal: true },
+    },
+    agentModelSorts: [
+      { displayName: 'Recommended', groups: [{ modelIds: ['nonexistent-id', 'internal-model'] }] },
+    ],
+  });
+  assert.deepEqual(parsed.ids, ['gemini-4-neon-high']);
 });
 
 test('parseQuotaSummary parses weekly and 5h buckets, spent pools, disabled windows and epoch resets', () => {
@@ -637,6 +713,54 @@ test('parseQuotaSummary parses weekly and 5h buckets, spent pools, disabled wind
   assert.equal(parseQuotaSummary(null), null);
   assert.equal(parseQuotaSummary({}), null);
   assert.equal(parseQuotaSummary({ groups: [] }), null);
+});
+
+test('parseRetryDelayMs parses Retry-After, fractional retryDelay, quotaResetDelay and quotaResetTimeStamp', () => {
+  const now = Date.parse('2026-11-28T03:40:00Z');
+  assert.equal(parseRetryDelayMs('', '2.5', now), 2500);
+  assert.equal(parseRetryDelayMs('', 'Sat, 28 Nov 2026 03:41:00 GMT', now), 60_000);
+  assert.equal(
+    parseRetryDelayMs(JSON.stringify({ error: { details: [{ retryDelay: '1.5s' }] } }), null, now),
+    1500,
+  );
+  assert.equal(
+    parseRetryDelayMs(JSON.stringify({ error: { details: [{ metadata: { quotaResetDelay: '1m30.5s' } }] } }), null, now),
+    90_500,
+  );
+  assert.equal(
+    parseRetryDelayMs(JSON.stringify({ error: { details: [{ metadata: { quotaResetDelay: '500ms' } }] } }), null, now),
+    500,
+  );
+  assert.equal(
+    parseRetryDelayMs(JSON.stringify({ error: { details: [{ metadata: { quotaResetTimeStamp: '2026-11-28T03:42:00Z' } }] } }), null, now),
+    120_000,
+  );
+  // Truncated non-JSON fallback
+  assert.equal(parseRetryDelayMs('... "retryDelay": "2.4s" ...', null, now), 2400);
+  assert.equal(parseRetryDelayMs('no delay here', null, now), null);
+});
+
+test('resolveRateLimitCooldownMs keeps transient capacity 429s brief and caps long quota resets', () => {
+  const now = Date.parse('2026-11-28T03:40:00Z');
+  const capNoDelay = JSON.stringify({ error: { code: 429, details: [{ reason: 'MODEL_CAPACITY_EXHAUSTED' }] } });
+  assert.equal(resolveRateLimitCooldownMs(capNoDelay, null, now), 3_000);
+
+  const capShort = JSON.stringify({ error: { code: 429, details: [{ reason: 'MODEL_CAPACITY_EXHAUSTED', retryDelay: '0.4s' }] } });
+  assert.equal(resolveRateLimitCooldownMs(capShort, null, now), 1_000);
+
+  const capLong = JSON.stringify({ error: { code: 429, details: [{ reason: 'MODEL_CAPACITY_EXHAUSTED', retryDelay: '120s' }] } });
+  assert.equal(resolveRateLimitCooldownMs(capLong, null, now), 15_000);
+
+  const quotaExplicit = JSON.stringify({ error: { code: 429, details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '2m30s' } }] } });
+  assert.equal(resolveRateLimitCooldownMs(quotaExplicit, null, now), 150_000);
+
+  const quotaFourHours = JSON.stringify({ error: { code: 429, details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '4h' } }] } });
+  assert.equal(resolveRateLimitCooldownMs(quotaFourHours, null, now), 30 * 60 * 1000);
+
+  const quotaNoDelay = JSON.stringify({ error: { code: 429, details: [{ reason: 'QUOTA_EXHAUSTED' }] } });
+  assert.equal(resolveRateLimitCooldownMs(quotaNoDelay, null, now), 60_000);
+
+  assert.equal(resolveRateLimitCooldownMs('{"error":{"code":429}}', null, now), 15_000);
 });
 
 test('groupModelsByEffort collapses multi-effort families and resolveUpstreamModelId maps back', () => {

@@ -15,8 +15,8 @@
 - **完整协议翻译**：system 消息、多模态（data URL 图片）、function calling（tool_calls ↔ functionCall/functionResponse）、`reasoning_content`（思考流）、usage 统计、finish_reason 映射。
 - **Gemini 3 thought signature 回放**：服务端按 tool_call id 记住上游下发的 thoughtSignature，下一轮请求自动附回 functionCall part——OpenAI 格式本身不携带签名，这是多轮工具调用不报错的必要机制。
 - **订阅额度友好（防风控）**：动态追踪 Antigravity 官方最新客户端版本号用于 User-Agent（版本过旧会被拒绝新模型）；请求信封带 `requestType: "agent"`、稳定派生的 `sessionId`、`agent-<uuid>` 请求 ID；连接复用不发送 `Connection: close`。
-- **429 冷却**：解析上游 Retry-After / retryDelay，按模型进入冷却窗口，冷却期内直接本地返回 429，不硬刷上游。
-- **不做虚假宣传的模型列表**：上游模型目录里标记 `disabled: true` 的条目（例如 `gemini-4-argon-disabled`，`tagTitle: "Unavailable"`、`tagDescription: "Gemini 4 Argon is currently available to Ultra and paid Pro plan subscribers."`）不会被写进 DSH 的模型列表，避免选择器里出现"选了必然失败"的模型；请求此类模型时返回上游自己的说明并提示刷新模型列表，而不是含义不明的 `404 Requested entity was not found`。模型的上下文/输出上限改从上游的 `maxTokens` / `maxOutputTokens` 字段读取。
+- **429 冷却**：解析上游 `Retry-After`（秒或 HTTP-date）、小数秒 `retryDelay`、`quotaResetDelay` 与 `quotaResetTimeStamp`，对瞬时算力拥挤（`MODEL_CAPACITY_EXHAUSTED`）仅做短冷却（默认 3 秒、上限 15 秒），冷却期内直接本地返回 429，不硬刷上游。
+- **不做虚假宣传的模型列表**：拉取模型目录优先走当前生成通道（默认 `daily`，与推理一致），按上游 `agentModelSorts` 过滤与保序（排除非选择器与 `isInternal` 内部槽位），并隐藏标记 `disabled: true` 的条目（例如 `gemini-4-argon-disabled`，`tagTitle: "Unavailable"`、`tagDescription: "Gemini 4 Argon is currently available to Ultra and paid Pro plan subscribers."`），避免选择器里出现"选了必然失败"的模型；请求此类模型时返回上游自己的说明并提示刷新模型列表，而不是含义不明的 `404 Requested entity was not found`。模型的上下文/输出上限改从上游的 `maxTokens` / `maxOutputTokens` 字段读取。
 - **浏览器信任围栏**：插件的 prefix 路由先于 DSH 自身的 Host/Origin 围栏被派发，因此插件自行实现同样的规则——`Host` 必须是本插件服务的地址（默认仅回环），跨站请求、`Origin` 为不透明的 `null`（沙箱 iframe 会这样发）、或 `Origin` 与 `Host` 不一致的请求一律 403；完全不带 `Host` 的请求只接受回环对端（例如进程内合成的请求）。
 - **设置页分模块**：整个区块拆成 **账号与配置 / 订阅额度 / 用量图表 / 可用模型** 四个面板，各自只显示自己的操作按钮（刷新客户端版本、刷新额度、刷新模型列表、退出登录）。四个面板在未登录时同样保留：额度与用量面板提示登录后可查看的内容，模型面板则显示登录提示而不展示清单——可用模型随账号订阅等级而定，该接口也需要 token，因此登出既不会退回单页排版，也不会把上一个账号的旧清单留在页面上。
 - **订阅额度展示（自动刷新）**：打开 Settings → Gemini OAuth 页面时查询 `v1internal:retrieveUserQuotaSummary`，对话完成后最多每分钟补查一次；状态轮询走两分钟缓存，因此连续对话不会每轮都消耗一次上游请求。展示各模型池（Gemini、Claude/GPT、Argon 等）的**周额度**（`weekly`）与 **5 小时额度**（`5h`）剩余百分比、进度条、重置时间与刷新时间，并支持手动点击「刷新额度」。
@@ -79,7 +79,7 @@ llm-pi-ai:
 - **UA 分场景**：generate/stream/loadCodeAssist 用 `antigravity/hub/<版本> darwin/arm64`；onboardUser 追加 ` google-api-nodejs-client/10.3.0`；OAuth token 刷新用 `Go-http-client/2.0`——每个环节与真实客户端一致。
 - **信封语义**：`requestType: "agent"`、`requestId: "agent-<uuid>"`、`userAgent: "antigravity"`、`request.sessionId` 由对话首条消息稳定哈希派生（同一会话不换 session）；删除 `safetySettings`；gemini-3 系剔除 `generationConfig.maxOutputTokens`。
 - **连接指纹**：不发送 `Connection: close`，复用 keep-alive 连接。
-- **限流退避**：429 时读取 `Retry-After` 头或响应内 `retryDelay`，进入按模型冷却（上限 30 分钟），冷却期内不发出上游请求。
+- **限流退避**：429 时解析 `Retry-After` 头或响应内 `retryDelay` / `quotaResetDelay` / `quotaResetTimeStamp`，进入按模型冷却（上限 30 分钟；`MODEL_CAPACITY_EXHAUSTED` 瞬时拥挤默认 3 秒、上限 15 秒，无提示的通用 429 兜底 15 秒），冷却期内不发出上游请求；退出登录时清空模型缓存与冷却状态。
 - **订阅 tier 识别**：请求权益按 `paidTier.id` 解析（Google AI Pro → `g1-pro-tier`），`currentTier` 显示 free-tier 只是注册态，不影响实际配额与模型访问。
 - **provider 自动配置**：登录成功和「刷新模型列表」时，自动写入 `llm-pi-ai.providers.gemini-oauth` 路由（含最新模型 ID 和 `GEMINI_OAUTH_API_KEY` 凭据引用）。DSH 提供设置服务时走官方 Models 页面同款路径——变更即时热生效并持久化到活跃 profile 的 `cordis.patch.yml`，只动 gemini-oauth 这一个路由，且由适配器自身的 schema 校验、失败自动回滚；设置服务不可用或写入失败时，才会回退写入遗留的 `~/.dsh/settings.yaml`（外科手术式合并，首次修改前自动备份为 `settings.yaml.bak-gemini-oauth-bridge`），旧版本部署重启后加载；热更新一旦成功就不再触碰该文件——DSH ≥ 0.2 下次启动会把它导入并重命名为 `settings.yaml.imported`，重写等于覆盖这份存档。同时在 `~/.dsh/.credentials.yaml` 里补上占位 key（只追加，不覆盖；无法确认结构的 version-1 文档一律不动并如实报错）。`chat_*`/`tab_*` 内部 ID 会被过滤。在 state 文件中设 `"providerSync": false` 可关闭自动写入。
 - **端口自愈**：DSH 每次启动可能绑定不同端口，而 `llm-pi-ai` 只接受字面量 `baseURL`（不支持变量插值），因此写下的路由可能指向一个早已没有进程监听的空端口——桥接本身完全正常，DSH 的模型请求却全部以 `Connection error` 告终。只要曾经发布过 provider 配置，插件就会把它重新指向本进程实际持有的监听地址：启动时执行一次（端口要等 socket 绑定后才可读，因此带重试），之后任何一次入站请求只要证明记录的地址已过期，也会在后台自动纠正。从未发布过 provider 的全新安装不会被触碰。

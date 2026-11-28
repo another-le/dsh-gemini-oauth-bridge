@@ -47,6 +47,18 @@ const upstream = http.createServer((req, res) => {
         res.end(JSON.stringify({ error: { code: 429, message: 'quota', details: [{ retryDelay: '30s' }] } }));
         return;
       }
+      if (upstream.mode === '429capacity') {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: {
+            code: 429,
+            message: 'No capacity available for model gemini-4-neon-high',
+            status: 'RESOURCE_EXHAUSTED',
+            details: [{ reason: 'MODEL_CAPACITY_EXHAUSTED' }, { retryDelay: '1.5s' }],
+          },
+        }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       // 200-with-nothing: the shapes that used to close as an empty success
       if (upstream.mode === 'ssedone') { res.end('data: [DONE]\n\n'); return; }
@@ -99,6 +111,40 @@ const upstream = http.createServer((req, res) => {
     }
     if (path === '/v1internal:fetchAvailableModels') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (upstream.mode === 'sortedModels') {
+        res.end(JSON.stringify({
+          models: {
+            'gemini-2.5-flash': { displayName: 'Gemini 3.5 Flash Lite', recommended: true, maxTokens: 1048576, maxOutputTokens: 65535, supportsImages: true },
+            'gemini-3.1-flash-image': { displayName: 'Gemini 3.1 Flash Image', maxTokens: 65536, maxOutputTokens: 65536, supportsImages: true },
+            'gemini-3.8-flash-tiered': { recommended: true, maxTokens: 1048576, maxOutputTokens: 65536, supportsImages: true },
+            'gemini-4-hydrogen-sonar': { recommended: true, maxTokens: 1048576, maxOutputTokens: 65536, supportsImages: true },
+            'gpt-oss-120b-medium': { displayName: 'GPT-OSS 120B (Medium)', recommended: true, maxTokens: 131072, maxOutputTokens: 32768 },
+            'gemini-4-neon-low': { displayName: 'Gemini 4 Neon (Low)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+            'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+            'gemini-4-neon-xhigh': { displayName: 'Gemini 4 Neon (XHigh)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+            'gemini-4-carbon-medium': { displayName: 'Gemini 4 Carbon (Medium)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+            'gemini-4-carbon-high': { displayName: 'Gemini 4 Carbon (High)', recommended: true, maxTokens: 1048576, maxOutputTokens: 262144, supportsImages: true },
+          },
+          agentModelSorts: [
+            {
+              displayName: 'Recommended',
+              groups: [
+                {
+                  modelIds: [
+                    'gemini-4-neon-high',
+                    'gemini-4-neon-xhigh',
+                    'gemini-4-neon-low',
+                    'gemini-4-carbon-medium',
+                    'gemini-4-carbon-high',
+                    'gpt-oss-120b-medium',
+                  ],
+                },
+              ],
+            },
+          ],
+        }));
+        return;
+      }
       res.end(JSON.stringify({
         models: {
           // limits in the upstream spelling; a parser reading only the legacy
@@ -326,6 +372,15 @@ test('429 upstream marks a cooldown and returns OpenAI-style 429 with Retry-Afte
   }
 });
 
+test('transient capacity 429 with decimal retryDelay uses a brief cooldown instead of 10 minutes', async (t) => {
+  t.after(() => { upstream.mode = undefined; });
+  upstream.mode = '429capacity';
+  const res = await chat({ model: 'gemini-4-neon-high', stream: true, messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(res.status, 429);
+  const retryAfter = Number(res.headers.get('retry-after'));
+  assert.ok(retryAfter >= 1 && retryAfter <= 5, `expected short Retry-After, got ${retryAfter}`);
+});
+
 test('streamed SSE survives byte-level fragmentation from upstream (cooldown bypassed via model choice)', async () => {
   upstream.mode = 'fragment';
   try {
@@ -398,6 +453,37 @@ test('refresh-models syncs llm-pi-ai.providers.gemini-oauth into settings.yaml',
   assert.equal((await res2.json()).provider.credential.created, false);
   assert.equal(readFileSync(settingsPath, 'utf8'), before);
   assert.equal(readFileSync(credPath, 'utf8'), credBefore);
+});
+
+test('refresh-models prioritizes generateBase and filters/orders catalog by agentModelSorts', async (t) => {
+  t.after(() => { upstream.mode = undefined; });
+  upstream.mode = 'sortedModels';
+  const beforeCalls = upstreamCalls.length;
+  const res = await fetch(`http://127.0.0.1:${port}/gemini-oauth-bridge/api/refresh-models`, { method: 'POST' });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.provider.models, 3);
+  assert.deepEqual(body.models, [
+    'gemini-4-neon-high',
+    'gemini-4-neon-xhigh',
+    'gemini-4-neon-low',
+    'gemini-4-carbon-medium',
+    'gemini-4-carbon-high',
+    'gpt-oss-120b-medium',
+  ]);
+  assert.ok(
+    upstreamCalls.slice(beforeCalls).some((c) => c.path === '/v1internal:fetchAvailableModels'),
+    'refresh-models must query the configured generateBase channel',
+  );
+
+  const v1Models = await (await fetch(`http://127.0.0.1:${port}/gemini-oauth-bridge/v1/models`)).json();
+  assert.deepEqual(
+    v1Models.data.map((m) => m.id),
+    ['gemini-4-neon', 'gemini-4-carbon', 'gpt-oss-120b-medium'],
+  );
+  assert.equal(v1Models.data[0].max_completion_tokens, 262144);
+  assert.deepEqual(v1Models.data[2].input, ['text']);
 });
 
 test('refresh-quota fetches weekly and 5h quota summary and surfaces it on status', async () => {
